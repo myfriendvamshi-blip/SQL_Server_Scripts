@@ -1,0 +1,195 @@
+/*==============================================================================
+ Generate_Migration_Backup_Restore_Scripts.sql
+ Run on the SOURCE server. It only GENERATES scripts (nothing is backed up,
+ restored or changed). Copy the output into the right server and run it.
+
+ Output (one line per row, in order):
+   STEP 1 [SOURCE] full backup          - apps still connected
+   STEP 2 [TARGET] restore full         - WITH NORECOVERY (+ MOVE clauses)
+   STEP 3 [SOURCE] CUTOVER              - SINGLE_USER (kicks apps out), diff
+                                          backup, tail-log backup WITH NORECOVERY
+                                          (source stays in RESTORING = no access)
+   STEP 4 [TARGET] finish restore       - diff NORECOVERY, tail log RECOVERY,
+                                          optional compatibility level change
+
+ SIMPLE recovery model databases cannot take log backups, so for those the
+ script skips steps 1-2 and generates: SINGLE_USER -> full backup -> OFFLINE on
+ the source, then a single full restore WITH RECOVERY on the target.
+==============================================================================*/
+SET NOCOUNT ON;
+
+------------------------------------------------------------------------------
+-- CONFIGURATION
+------------------------------------------------------------------------------
+DECLARE @DatabaseList      NVARCHAR(MAX) = N'DB1,DB2,DB3';      -- comma separated
+DECLARE @BackupPath        NVARCHAR(500) = N'\\fileshare\sqlbackup\migration\'; -- must be reachable by BOTH servers
+DECLARE @TargetDataPath    NVARCHAR(500) = NULL;  -- e.g. N'D:\SQLData\'; NULL = same path as source
+DECLARE @TargetLogPath     NVARCHAR(500) = NULL;  -- e.g. N'L:\SQLLogs\'; NULL = same path as source
+DECLARE @UseCompression    BIT           = 1;
+DECLARE @UseDiff           BIT           = 1;     -- 1 = diff backup at cutover (shorter downtime, fewer files)
+DECLARE @TargetCompatLevel INT           = NULL;  -- e.g. 160 for SQL 2022; NULL = leave unchanged
+
+------------------------------------------------------------------------------
+-- PREP
+------------------------------------------------------------------------------
+DECLARE @bp NVARCHAR(500) = CASE WHEN RIGHT(@BackupPath, 1) IN (N'\', N'/') THEN @BackupPath ELSE @BackupPath + N'\' END;
+DECLARE @td NVARCHAR(500) = CASE WHEN @TargetDataPath IS NULL THEN NULL
+                                 WHEN RIGHT(@TargetDataPath, 1) = N'\' THEN @TargetDataPath ELSE @TargetDataPath + N'\' END;
+DECLARE @tl NVARCHAR(500) = CASE WHEN @TargetLogPath IS NULL THEN NULL
+                                 WHEN RIGHT(@TargetLogPath, 1) = N'\' THEN @TargetLogPath ELSE @TargetLogPath + N'\' END;
+DECLARE @opt NVARCHAR(100) = N'CHECKSUM, ' + CASE WHEN @UseCompression = 1 THEN N'COMPRESSION, ' ELSE N'' END + N'STATS = 10';
+
+IF OBJECT_ID('tempdb..#db')  IS NOT NULL DROP TABLE #db;
+IF OBJECT_ID('tempdb..#mv')  IS NOT NULL DROP TABLE #mv;
+IF OBJECT_ID('tempdb..#out') IS NOT NULL DROP TABLE #out;
+
+CREATE TABLE #db  (id INT IDENTITY(1,1) PRIMARY KEY, name SYSNAME, simple_model BIT);
+CREATE TABLE #mv  (db SYSNAME, fid INT, line NVARCHAR(1500));
+CREATE TABLE #out (seq INT IDENTITY(1,1) PRIMARY KEY, line NVARCHAR(MAX));
+
+INSERT #db (name, simple_model)
+SELECT d.name, CASE WHEN d.recovery_model_desc = 'SIMPLE' THEN 1 ELSE 0 END
+FROM sys.databases d
+JOIN (SELECT LTRIM(RTRIM(value)) AS v FROM STRING_SPLIT(@DatabaseList, N',')) s ON d.name = s.v
+WHERE d.database_id > 4 AND d.state_desc = 'ONLINE'
+ORDER BY d.name;
+
+-- Warn about names that were skipped
+INSERT #out (line)
+SELECT N'-- WARNING: ' + s.v + N' skipped (not found, not ONLINE, or a system database)'
+FROM (SELECT LTRIM(RTRIM(value)) AS v FROM STRING_SPLIT(@DatabaseList, N',')) s
+WHERE s.v <> N'' AND NOT EXISTS (SELECT 1 FROM #db d WHERE d.name = s.v);
+
+-- MOVE clauses (target path if supplied, otherwise same folder as source)
+INSERT #mv (db, fid, line)
+SELECT d.name, mf.file_id,
+       N'    MOVE N''' + REPLACE(mf.name, '''', '''''') + N''' TO N'''
+     + CASE WHEN mf.type = 1 AND @tl IS NOT NULL THEN @tl
+            WHEN mf.type <> 1 AND @td IS NOT NULL THEN @td
+            ELSE LEFT(mf.physical_name, LEN(mf.physical_name) - x.p + 1) END
+     + RIGHT(mf.physical_name, x.p - 1) + N''','
+FROM #db d
+JOIN sys.master_files mf ON mf.database_id = DB_ID(d.name)
+CROSS APPLY (SELECT CHARINDEX(N'\', REVERSE(mf.physical_name)) AS p) x;
+
+DECLARE @i INT, @n INT, @db SYSNAME, @q NVARCHAR(300), @simple BIT;
+SELECT @n = COUNT(*) FROM #db;
+
+INSERT #out (line) VALUES
+ (N'-- Generated ' + CONVERT(NVARCHAR(30), GETDATE(), 120) + N' from ' + @@SERVERNAME),
+ (N'-- Databases: ' + ISNULL((SELECT STRING_AGG(name, N', ') FROM #db), N'(none)')), (N'');
+
+------------------------------------------------------------------------------
+-- STEP 1 [SOURCE] full backup (apps still connected)
+------------------------------------------------------------------------------
+INSERT #out (line) VALUES (N'-- ===== STEP 1 [SOURCE: ' + @@SERVERNAME + N'] FULL BACKUP (apps can stay connected) ====='), (N'');
+SET @i = 1;
+WHILE @i <= @n
+BEGIN
+    SELECT @db = name, @q = QUOTENAME(name), @simple = simple_model FROM #db WHERE id = @i;
+    IF @simple = 1
+        INSERT #out (line) VALUES (N'-- ' + @q + N' is SIMPLE recovery: no pre-seed possible, see STEP 3');
+    ELSE
+        INSERT #out (line) VALUES
+         (N'BACKUP DATABASE ' + @q),
+         (N'TO DISK = N''' + @bp + @db + N'_FULL.bak'''),
+         (N'WITH ' + @opt + N';'), (N'');
+    SET @i += 1;
+END
+
+------------------------------------------------------------------------------
+-- STEP 2 [TARGET] restore full WITH NORECOVERY
+------------------------------------------------------------------------------
+INSERT #out (line) VALUES (N'-- ===== STEP 2 [TARGET] RESTORE FULL WITH NORECOVERY ====='), (N'');
+SET @i = 1;
+WHILE @i <= @n
+BEGIN
+    SELECT @db = name, @q = QUOTENAME(name), @simple = simple_model FROM #db WHERE id = @i;
+    IF @simple = 0
+    BEGIN
+        INSERT #out (line) VALUES
+         (N'RESTORE DATABASE ' + @q),
+         (N'FROM DISK = N''' + @bp + @db + N'_FULL.bak'''),
+         (N'WITH');
+        INSERT #out (line) SELECT line FROM #mv WHERE db = @db ORDER BY fid;
+        INSERT #out (line) VALUES (N'    NORECOVERY, STATS = 10;'), (N'');
+    END
+    SET @i += 1;
+END
+
+------------------------------------------------------------------------------
+-- STEP 3 [SOURCE] cutover
+------------------------------------------------------------------------------
+INSERT #out (line) VALUES
+ (N'-- ===== STEP 3 [SOURCE: ' + @@SERVERNAME + N'] CUTOVER (stop app services + log backup jobs first) ====='),
+ (N'');
+SET @i = 1;
+WHILE @i <= @n
+BEGIN
+    SELECT @db = name, @q = QUOTENAME(name), @simple = simple_model FROM #db WHERE id = @i;
+    INSERT #out (line) VALUES (N'ALTER DATABASE ' + @q + N' SET SINGLE_USER WITH ROLLBACK IMMEDIATE;');
+    IF @simple = 1
+        INSERT #out (line) VALUES
+         (N'BACKUP DATABASE ' + @q),
+         (N'TO DISK = N''' + @bp + @db + N'_FULL_FINAL.bak'''),
+         (N'WITH ' + @opt + N';'),
+         (N'ALTER DATABASE ' + @q + N' SET OFFLINE;   -- blocks access (SIMPLE model cannot use NORECOVERY)'), (N'');
+    ELSE
+    BEGIN
+        IF @UseDiff = 1
+            INSERT #out (line) VALUES
+             (N'BACKUP DATABASE ' + @q),
+             (N'TO DISK = N''' + @bp + @db + N'_DIFF.bak'''),
+             (N'WITH DIFFERENTIAL, ' + @opt + N';');
+        INSERT #out (line) VALUES
+         (N'BACKUP LOG ' + @q),
+         (N'TO DISK = N''' + @bp + @db + N'_TAIL.trn'''),
+         (N'WITH NORECOVERY, ' + @opt + N';   -- source now RESTORING, nobody can connect'), (N'');
+    END
+    SET @i += 1;
+END
+
+------------------------------------------------------------------------------
+-- STEP 4 [TARGET] finish restore
+------------------------------------------------------------------------------
+INSERT #out (line) VALUES (N'-- ===== STEP 4 [TARGET] FINISH RESTORE ====='), (N'');
+SET @i = 1;
+WHILE @i <= @n
+BEGIN
+    SELECT @db = name, @q = QUOTENAME(name), @simple = simple_model FROM #db WHERE id = @i;
+    IF @simple = 1
+    BEGIN
+        INSERT #out (line) VALUES
+         (N'RESTORE DATABASE ' + @q),
+         (N'FROM DISK = N''' + @bp + @db + N'_FULL_FINAL.bak'''),
+         (N'WITH');
+        INSERT #out (line) SELECT line FROM #mv WHERE db = @db ORDER BY fid;
+        INSERT #out (line) VALUES (N'    RECOVERY, STATS = 10;');
+    END
+    ELSE
+    BEGIN
+        IF @UseDiff = 1
+            INSERT #out (line) VALUES
+             (N'RESTORE DATABASE ' + @q),
+             (N'FROM DISK = N''' + @bp + @db + N'_DIFF.bak'''),
+             (N'WITH NORECOVERY, STATS = 10;');
+        INSERT #out (line) VALUES
+         (N'RESTORE LOG ' + @q),
+         (N'FROM DISK = N''' + @bp + @db + N'_TAIL.trn'''),
+         (N'WITH RECOVERY, STATS = 10;');
+    END
+    IF @TargetCompatLevel IS NOT NULL
+        INSERT #out (line) VALUES (N'ALTER DATABASE ' + @q + N' SET COMPATIBILITY_LEVEL = ' + CAST(@TargetCompatLevel AS NVARCHAR(10)) + N';');
+    INSERT #out (line) VALUES (N'');
+    SET @i += 1;
+END
+
+INSERT #out (line) VALUES
+ (N'-- ===== AFTER RESTORE CHECKLIST ====='),
+ (N'-- * Orphaned users:  ALTER USER [user] WITH LOGIN = [login];  (or migrate logins with SIDs first)'),
+ (N'-- * Agent jobs, linked servers, credentials, operators/alerts'),
+ (N'-- * DBCC CHECKDB, then UPDATE STATISTICS / sp_updatestats on the new version'),
+ (N'-- * If the migration fails, bring the source back: RESTORE DATABASE [db] WITH RECOVERY;  (or SET ONLINE for SIMPLE)'),
+ (N'-- * If @UseDiff = 0 and log backup jobs ran since STEP 1, restore those log backups before the tail log');
+
+SELECT line AS [Generated Script] FROM #out ORDER BY seq;
