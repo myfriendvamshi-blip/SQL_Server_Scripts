@@ -1,4 +1,51 @@
 
+USE msdb;
+DECLARE @old nvarchar(128) = N'OldServerName';
+DECLARE @new nvarchar(128) = N'NewServerName';
+
+SELECT j.name AS job_name, s.step_id, s.step_name,
+       s.command AS old_command,
+       REPLACE(s.command, @old, @new) AS new_command
+FROM dbo.sysjobsteps s
+JOIN dbo.sysjobs j ON j.job_id = s.job_id
+WHERE s.subsystem = 'SSIS'
+  AND s.command LIKE '%' + @old + '%';
+
+
+USE msdb;
+SET NOCOUNT ON;
+
+DECLARE @old nvarchar(128) = N'OldServerName';
+DECLARE @new nvarchar(128) = N'NewServerName';
+DECLARE @job_id uniqueidentifier, @step_id int, @cmd nvarchar(max);
+
+DECLARE c CURSOR LOCAL FAST_FORWARD FOR
+    SELECT job_id, step_id, command
+    FROM dbo.sysjobsteps
+    WHERE subsystem = 'SSIS'
+      AND command LIKE '%' + @old + '%';
+
+OPEN c;
+FETCH NEXT FROM c INTO @job_id, @step_id, @cmd;
+
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    SET @cmd = REPLACE(@cmd, @old, @new);
+
+    EXEC dbo.sp_update_jobstep
+         @job_id  = @job_id,
+         @step_id = @step_id,
+         @command = @cmd;
+
+    PRINT 'Updated job ' + CAST(@job_id AS nvarchar(50)) + ' step ' + CAST(@step_id AS nvarchar(10));
+    FETCH NEXT FROM c INTO @job_id, @step_id, @cmd;
+END
+
+CLOSE c;
+DEALLOCATE c;
+
+
+
 $src    = "C:\SSIS_Packages"
 $server = "TargetServerName"
 
