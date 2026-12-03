@@ -1,3 +1,35 @@
+USE msdb;
+SET NOCOUNT ON;
+
+DECLARE @pwd nvarchar(128) = N'YourPackagePassword';
+DECLARE @job_id uniqueidentifier, @step_id int, @cmd nvarchar(max);
+
+DECLARE c CURSOR LOCAL FAST_FORWARD FOR
+    SELECT job_id, step_id, command
+    FROM dbo.sysjobsteps
+    WHERE subsystem = 'SSIS'
+      AND command LIKE '%/SQL%'
+      AND command NOT LIKE '%/DECRYPT%';
+
+OPEN c;
+FETCH NEXT FROM c INTO @job_id, @step_id, @cmd;
+
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    SET @cmd = @cmd + N' /DECRYPT "' + @pwd + N'"';
+
+    EXEC dbo.sp_update_jobstep
+         @job_id  = @job_id,
+         @step_id = @step_id,
+         @command = @cmd;
+
+    PRINT 'Updated job ' + CAST(@job_id AS nvarchar(50)) + ' step ' + CAST(@step_id AS nvarchar(10));
+    FETCH NEXT FROM c INTO @job_id, @step_id, @cmd;
+END
+
+CLOSE c;
+DEALLOCATE c;
+
 
 USE msdb;
 DECLARE @old nvarchar(128) = N'OldServerName';
