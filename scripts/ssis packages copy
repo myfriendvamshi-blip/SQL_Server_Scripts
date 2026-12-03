@@ -1,3 +1,15 @@
+
+$src    = "C:\SSIS_Packages"
+$server = "TargetServerName"
+
+Get-ChildItem -Path $src -Filter *.dtsx | ForEach-Object {
+    $name = $_.BaseName
+    Write-Host "Deploying $name ..."
+    dtutil /FILE "$($_.FullName)" /COPY "SQL;$name" /DestServer $server /Q
+    if ($LASTEXITCODE -ne 0) { Write-Warning "Failed: $name (exit code $LASTEXITCODE)" }
+}
+
+
 Option 1: T-SQL via linked server (copies folders and packages, preserving the blobs)
 
 -- Run on DESTINATION; [SRC] = linked server to source
