@@ -10,6 +10,18 @@ Get-ChildItem -Path $src -Filter *.dtsx | ForEach-Object {
 }
 
 
+$src    = "C:\SSIS_Packages"
+$server = "TargetServerName"
+$pwd    = "YourPackagePassword"
+$level  = 2   # 2 = EncryptSensitiveWithPassword, 3 = EncryptAllWithPassword
+
+Get-ChildItem -Path $src -Filter *.dtsx | ForEach-Object {
+    $name = $_.BaseName
+    Write-Host "Deploying $name ..."
+    dtutil /FILE "$($_.FullName)" /DECRYPT $pwd /COPY "SQL;$name" /DestServer $server /ENCRYPT "SQL;$name;$level;$pwd" /Q
+    if ($LASTEXITCODE -ne 0) { Write-Warning "Failed: $name (exit code $LASTEXITCODE)" }
+}
+
 Option 1: T-SQL via linked server (copies folders and packages, preserving the blobs)
 
 -- Run on DESTINATION; [SRC] = linked server to source
