@@ -1,0 +1,269 @@
+/*
+  Disable enabled SQL Agent jobs that depend on OFFLINE / missing databases.
+  Covers ALL step subsystems (T-SQL, SSIS, PowerShell, CmdExec, SSAS, ...)
+  plus SSISDB catalog packages.  Requires SQL Server 2017+ (STRING_AGG).
+
+  How a job step is linked to a database:
+    1. Step database   - the step's "Database" setting is offline / not found
+    2. Command text    - the database name appears in the step command
+                         (USE db, Initial Catalog=db, -d db, 3-part names ...)
+    3. SSISDB params   - for SSIS steps using \SSISDB\Folder\Project\Pkg.dtsx:
+                         project/package parameters + environment variables
+                         whose value contains the database name
+    4. SSISDB errors   - SSISDB execution error messages (last @HistoryDays)
+                         that mention the database
+  Job history evidence = failed history rows for that step mentioning the DB.
+
+  Settings:
+    @WhatIf = 1   preview only (default). Set 0 to actually disable.
+    @RequireHistoryEvidence = 1  only disable jobs with failed history for the DB.
+    @IncludeTextMatches = 1      include command-text / SSISDB matches (2-4 above).
+    @MigratedDbList  databases already dropped from this server (no longer in
+                     sys.databases), comma separated, e.g. N'SalesDB,HRDB'.
+                     Offline databases are detected automatically.
+*/
+USE msdb;
+GO
+SET NOCOUNT ON;
+
+DECLARE @WhatIf bit = 1;
+DECLARE @RequireHistoryEvidence bit = 0;
+DECLARE @IncludeTextMatches bit = 1;
+DECLARE @MigratedDbList nvarchar(max) = N'';
+DECLARE @HistoryDays int = 90;
+
+------------------------------------------------------------------
+-- 1. Databases of interest (offline + listed dropped/migrated ones)
+------------------------------------------------------------------
+IF OBJECT_ID('tempdb..#Dbs') IS NOT NULL DROP TABLE #Dbs;
+CREATE TABLE #Dbs (
+    DbName  sysname COLLATE Latin1_General_CI_AS NOT NULL PRIMARY KEY,
+    DbState nvarchar(60) NOT NULL
+);
+
+INSERT #Dbs (DbName, DbState)
+SELECT name COLLATE Latin1_General_CI_AS, state_desc
+FROM sys.databases
+WHERE state_desc <> 'ONLINE' AND database_id > 4;
+
+INSERT #Dbs (DbName, DbState)
+SELECT DISTINCT LTRIM(RTRIM(value)) COLLATE Latin1_General_CI_AS,
+       N'NOT FOUND (migrated/dropped)'
+FROM STRING_SPLIT(@MigratedDbList, N',')
+WHERE LTRIM(RTRIM(value)) <> N''
+  AND NOT EXISTS (SELECT 1 FROM sys.databases d
+                  WHERE d.name COLLATE Latin1_General_CI_AS = LTRIM(RTRIM(value)) COLLATE Latin1_General_CI_AS)
+  AND NOT EXISTS (SELECT 1 FROM #Dbs x
+                  WHERE x.DbName = LTRIM(RTRIM(value)) COLLATE Latin1_General_CI_AS);
+
+------------------------------------------------------------------
+-- 2. Collect links between job steps and those databases
+------------------------------------------------------------------
+IF OBJECT_ID('tempdb..#Hits') IS NOT NULL DROP TABLE #Hits;
+CREATE TABLE #Hits (
+    job_id      uniqueidentifier NOT NULL,
+    step_id     int              NOT NULL,
+    DbName      sysname COLLATE Latin1_General_CI_AS NOT NULL,
+    DbState     nvarchar(60)     NOT NULL,
+    MatchSource nvarchar(100)    NOT NULL,
+    MatchDetail nvarchar(400)    NULL
+);
+
+-- 2a. Step "Database" setting is offline / missing (any subsystem)
+INSERT #Hits
+SELECT s.job_id, s.step_id,
+       s.database_name COLLATE Latin1_General_CI_AS,
+       ISNULL(d.state_desc, N'NOT FOUND ON THIS SERVER'),
+       N'Step database', s.subsystem
+FROM dbo.sysjobsteps s
+LEFT JOIN sys.databases d
+       ON d.name COLLATE Latin1_General_CI_AS = s.database_name COLLATE Latin1_General_CI_AS
+WHERE s.database_name IS NOT NULL
+  AND s.database_name <> N''
+  AND (d.name IS NULL OR d.state_desc <> 'ONLINE');
+
+IF @IncludeTextMatches = 1
+BEGIN
+    -- 2b. Database name appears in the step command (any subsystem)
+    INSERT #Hits
+    SELECT s.job_id, s.step_id, d.DbName, d.DbState, N'Command text', s.subsystem
+    FROM dbo.sysjobsteps s
+    JOIN #Dbs d
+      ON CHARINDEX(d.DbName, s.command COLLATE Latin1_General_CI_AS) > 0;
+
+    -- 2c/2d. SSIS steps that run packages from the SSISDB catalog
+    IF DB_ID(N'SSISDB') IS NOT NULL
+    BEGIN
+        DECLARE @sql nvarchar(max) = N'
+        CREATE TABLE #SsisSteps (
+            job_id uniqueidentifier, step_id int, project_id bigint,
+            folder_name  nvarchar(260) COLLATE Latin1_General_CI_AS,
+            project_name nvarchar(260) COLLATE Latin1_General_CI_AS,
+            package_name nvarchar(260) COLLATE Latin1_General_CI_AS
+        );
+
+        INSERT #SsisSteps
+        SELECT s.job_id, s.step_id, x.project_id,
+               x.fn COLLATE Latin1_General_CI_AS,
+               x.pn COLLATE Latin1_General_CI_AS,
+               x.kn COLLATE Latin1_General_CI_AS
+        FROM msdb.dbo.sysjobsteps s
+        JOIN (SELECT f.name AS fn, p.name AS pn, p.project_id, pk.name AS kn
+              FROM SSISDB.catalog.packages pk
+              JOIN SSISDB.catalog.projects p ON p.project_id = pk.project_id
+              JOIN SSISDB.catalog.folders  f ON f.folder_id  = p.folder_id) x
+          ON CHARINDEX((N''\SSISDB\'' + x.fn + N''\'' + x.pn + N''\'' + x.kn) COLLATE Latin1_General_CI_AS,
+                       s.command COLLATE Latin1_General_CI_AS) > 0
+        WHERE s.subsystem = N''SSIS'';
+
+        -- project / package parameters (connection strings etc.)
+        INSERT #Hits
+        SELECT ss.job_id, ss.step_id, d.DbName, d.DbState,
+               N''SSISDB parameter'', op.object_name + N'' / '' + op.parameter_name
+        FROM #SsisSteps ss
+        JOIN SSISDB.catalog.object_parameters op
+          ON op.project_id = ss.project_id
+         AND (op.object_type = 20
+              OR (op.object_type = 30
+                  AND op.object_name COLLATE Latin1_General_CI_AS = ss.package_name))
+        JOIN #Dbs d
+          ON CHARINDEX(d.DbName,
+                       CONVERT(nvarchar(4000), COALESCE(op.default_value, op.design_default_value))
+                       COLLATE Latin1_General_CI_AS) > 0;
+
+        -- parameters mapped to environment variables
+        INSERT #Hits
+        SELECT ss.job_id, ss.step_id, d.DbName, d.DbState,
+               N''SSISDB environment variable'', ev.name
+        FROM #SsisSteps ss
+        JOIN SSISDB.catalog.object_parameters op
+          ON op.project_id = ss.project_id
+         AND op.value_type = ''R''
+         AND (op.object_type = 20
+              OR (op.object_type = 30
+                  AND op.object_name COLLATE Latin1_General_CI_AS = ss.package_name))
+        JOIN SSISDB.catalog.environment_variables ev
+          ON ev.name = op.referenced_variable_name
+        JOIN #Dbs d
+          ON CHARINDEX(d.DbName,
+                       CONVERT(nvarchar(4000), ev.value) COLLATE Latin1_General_CI_AS) > 0;
+
+        -- recent SSISDB execution errors mentioning the database
+        INSERT #Hits
+        SELECT DISTINCT ss.job_id, ss.step_id, d.DbName, d.DbState,
+               N''SSISDB execution error'',
+               N''Error in last '' + CONVERT(nvarchar(10), @HistoryDays) + N'' days''
+        FROM #SsisSteps ss
+        JOIN SSISDB.catalog.executions ex
+          ON ex.folder_name  COLLATE Latin1_General_CI_AS = ss.folder_name
+         AND ex.project_name COLLATE Latin1_General_CI_AS = ss.project_name
+         AND ex.package_name COLLATE Latin1_General_CI_AS = ss.package_name
+         AND ex.start_time >= DATEADD(DAY, -@HistoryDays, SYSDATETIMEOFFSET())
+        JOIN SSISDB.catalog.event_messages em
+          ON em.operation_id = ex.execution_id
+         AND em.message_type = 120
+        JOIN #Dbs d
+          ON CHARINDEX(d.DbName, em.message COLLATE Latin1_General_CI_AS) > 0;';
+
+        EXEC sys.sp_executesql @sql, N'@HistoryDays int', @HistoryDays = @HistoryDays;
+    END
+END
+
+------------------------------------------------------------------
+-- 3. Report: enabled jobs only, with job history evidence
+------------------------------------------------------------------
+IF OBJECT_ID('tempdb..#Report') IS NOT NULL DROP TABLE #Report;
+
+SELECT j.job_id,
+       j.name AS JobName,
+       s.step_id,
+       s.step_name,
+       s.subsystem,
+       x.DbName,
+       x.DbState,
+       x.MatchedBy,
+       ev.HistoryFailures,
+       lr.LastRunDateTime,
+       lr.LastRunStatus,
+       (SELECT COUNT(*) FROM dbo.sysjobsteps t WHERE t.job_id = j.job_id) AS TotalSteps
+INTO #Report
+FROM (
+    SELECT job_id, step_id, DbName, DbState,
+           STRING_AGG(MatchSource + N' (' + ISNULL(MatchDetail, N'') + N')', N'; ') AS MatchedBy
+    FROM (SELECT DISTINCT job_id, step_id, DbName, DbState, MatchSource, MatchDetail
+          FROM #Hits) u
+    GROUP BY job_id, step_id, DbName, DbState
+) x
+JOIN dbo.sysjobs     j ON j.job_id = x.job_id AND j.enabled = 1
+JOIN dbo.sysjobsteps s ON s.job_id = x.job_id AND s.step_id = x.step_id
+OUTER APPLY (
+    SELECT COUNT(*) AS HistoryFailures
+    FROM dbo.sysjobhistory h
+    WHERE h.job_id = x.job_id
+      AND h.step_id = x.step_id
+      AND h.run_status = 0
+      AND ( CHARINDEX(x.DbName, h.message COLLATE Latin1_General_CI_AS) > 0
+            OR ( s.database_name COLLATE Latin1_General_CI_AS = x.DbName
+                 AND h.sql_message_id IN (4060, 942, 945, 926) ) )
+) ev
+OUTER APPLY (
+    SELECT TOP (1)
+           msdb.dbo.agent_datetime(h.run_date, h.run_time) AS LastRunDateTime,
+           CASE h.run_status WHEN 0 THEN 'Failed' WHEN 1 THEN 'Succeeded'
+                             WHEN 2 THEN 'Retry'  WHEN 3 THEN 'Canceled'
+                             ELSE 'Other' END AS LastRunStatus
+    FROM dbo.sysjobhistory h
+    WHERE h.job_id = x.job_id AND h.step_id = x.step_id
+    ORDER BY h.instance_id DESC
+) lr;
+
+-- Step-level review list
+SELECT JobName, step_id, step_name, subsystem, DbName, DbState,
+       MatchedBy, HistoryFailures, LastRunDateTime, LastRunStatus
+FROM #Report
+ORDER BY JobName, step_id, DbName;
+
+------------------------------------------------------------------
+-- 4. Jobs to disable (TotalSteps > AffectedSteps = job also has other steps)
+------------------------------------------------------------------
+IF OBJECT_ID('tempdb..#ToDisable') IS NOT NULL DROP TABLE #ToDisable;
+
+SELECT r.job_id,
+       r.JobName,
+       COUNT(DISTINCT r.step_id) AS AffectedSteps,
+       MAX(r.TotalSteps)         AS TotalSteps,
+       SUM(r.HistoryFailures)    AS HistoryFailures
+INTO #ToDisable
+FROM #Report r
+GROUP BY r.job_id, r.JobName
+HAVING @RequireHistoryEvidence = 0 OR SUM(r.HistoryFailures) > 0;
+
+SELECT JobName AS JobsToDisable, AffectedSteps, TotalSteps, HistoryFailures
+FROM #ToDisable
+ORDER BY JobName;
+
+IF @WhatIf = 1
+BEGIN
+    PRINT 'WhatIf mode: nothing was changed. Set @WhatIf = 0 to disable the jobs above.';
+    RETURN;
+END
+
+------------------------------------------------------------------
+-- 5. Disable
+------------------------------------------------------------------
+DECLARE @job_id uniqueidentifier, @name sysname;
+
+DECLARE c CURSOR LOCAL FAST_FORWARD FOR
+    SELECT job_id, JobName FROM #ToDisable;
+OPEN c;
+FETCH NEXT FROM c INTO @job_id, @name;
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    EXEC dbo.sp_update_job @job_id = @job_id, @enabled = 0;
+    PRINT 'Disabled job: ' + @name;
+    FETCH NEXT FROM c INTO @job_id, @name;
+END
+CLOSE c;
+DEALLOCATE c;
+
+-- Rollback: EXEC msdb.dbo.sp_update_job @job_name = N'JobName', @enabled = 1;
